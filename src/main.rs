@@ -330,7 +330,7 @@ async fn main() {
         .allow_headers(Any);
 
     //define the routes that the "website" allows
-    let current_max = CONFIG.read().unwrap().max_upload_size;
+
     let api_routes = Router::new()
         .route("/files", get(functions::api_list_files))
         .route("/upload", post(functions::api_upload))
@@ -345,7 +345,7 @@ async fn main() {
         .route("/delete", post(functions::api_delete))
         .route_layer(middleware::from_fn(functions::api_require_auth))
         .route("/auth", post(functions::api_login))
-        .layer(DefaultBodyLimit::max(current_max as usize));
+        .layer(DefaultBodyLimit::disable());
 
     let app = Router::new()
         // Anything starting with /api goes to the API router

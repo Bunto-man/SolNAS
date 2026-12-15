@@ -152,7 +152,11 @@ pub async fn api_upload(headers: HeaderMap, mut multipart: Multipart) -> impl In
         .and_then(|val| val.to_str().ok())
         .and_then(|val| val.parse().ok())
         .unwrap_or(0);
-    let current_max = CONFIG.read().unwrap().max_upload_size;
+    let current_max = CONFIG
+        .read()
+        .unwrap_or_else(|e| e.into_inner()) //changed this to prevent a crash
+        .max_upload_size;
+
     if total_request_size > current_max {
         println!("file too large.");
         return (
@@ -171,10 +175,24 @@ pub async fn api_upload(headers: HeaderMap, mut multipart: Multipart) -> impl In
     //track all the names of the successful files
     let mut uploaded_files = Vec::new();
 
-    while let Some(mut field) = multipart.next_field().await.unwrap() {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break, // No more fields in the multipart stream
+            Err(e) => {
+                println!("ERROR: Failed to read next multipart field: {}", e);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "status": "error",
+                        "message": "Invalid or interrupted multipart upload."
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
         if let Some(filename) = field.file_name().map(|s| s.to_string()) {
-            //add the new stuff in
-            //safe path variable
             let full_path = match resolve_safe_path(&filename) {
                 Ok(path) => path,
                 Err(e) => {
@@ -186,7 +204,7 @@ pub async fn api_upload(headers: HeaderMap, mut multipart: Multipart) -> impl In
                         .into_response();
                 }
             };
-            //parent directory creator
+
             if let Some(parent_dir) = full_path.parent() {
                 if let Err(e) = tokio::fs::create_dir_all(parent_dir).await {
                     println!(
@@ -194,12 +212,13 @@ pub async fn api_upload(headers: HeaderMap, mut multipart: Multipart) -> impl In
                         filename, e
                     );
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"status": "error", "message": "Server error creating parent folders."}))
-                    ).into_response();
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"status": "error", "message": "Server error creating parent folders."})),
+                        )
+                            .into_response();
                 }
             }
-            //finally, create the file with the full path and set it in.
+
             let file = match tokio::fs::File::create(&full_path).await {
                 Ok(f) => f,
                 Err(e) => {
@@ -248,32 +267,59 @@ pub async fn api_upload(headers: HeaderMap, mut multipart: Multipart) -> impl In
                     0.0
                 };
 
-                // -- APPLYING THE UPLOAD SPEED LIMIT --
-                let maxspeed = CONFIG.read().unwrap().upload_speed_bps;
-                let current_speed = maxspeed;
+                // Fixed dynamic upload speed
+                let current_speed = CONFIG
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .upload_speed_bps;
+
                 if current_speed > 0 {
                     let seconds_for_chunk = chunk.len() as f64 / current_speed as f64;
                     let sleep_duration = std::time::Duration::from_secs_f64(seconds_for_chunk);
-
-                    // Force the server to pause, effectively throttling the upload
                     tokio::time::sleep(sleep_duration).await;
                 }
-                // Write the network chunk into RAM buffer.
-                buf_writer.write_all(&chunk).await.unwrap();
+                match buf_writer.write_all(&chunk).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        println!("\nERROR: Disk write failed for '{}': {}", filename, e);
+                        drop(buf_writer);
+                        let _ = tokio::fs::remove_file(&full_path).await;
+                        println!("🧹 Cleaned up partial file after disk error: {}", filename);
+
+                        return (
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            Json(json!({"status": "error", "message": "Server error writing file to disk."})),
+                                        )
+                                            .into_response();
+                    }
+                }
 
                 if last_print.elapsed().as_millis() > 200 {
                     print!(
                         "\rUploading '{}' || {:.2} Megabytes Written  {:.2}%",
                         filename, write_size, percentage
                     );
-
-                    std::io::stdout().flush().unwrap();
+                    // 4. Replaced `std::io::stdout().flush().unwrap()`
+                    let _ = std::io::stdout().flush();
                     last_print = Instant::now();
                 }
             }
+            //flush the writer when it's done.
+            match buf_writer.flush().await {
+                Ok(_) => {}
+                Err(e) => {
+                    println!("\nERROR: Failed to flush '{}' to disk: {}", filename, e);
+                    drop(buf_writer);
+                    let _ = tokio::fs::remove_file(&full_path).await;
+                    println!("🧹 Cleaned up partial file after flush error: {}", filename);
 
-            //flush the writer if it's done.
-            buf_writer.flush().await.unwrap();
+                    return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({"status": "error", "message": "Server error finalizing file on disk."})),
+                                )
+                                    .into_response();
+                }
+            }
 
             //added some pretty diagnostic stuff.
             println!(
