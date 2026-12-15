@@ -1,7 +1,7 @@
 use axum::{
     Json,
     body::Body,
-    extract::{Multipart, Path as AxumPath, Query, RawQuery, Request},
+    extract::{ConnectInfo, Multipart, Path as AxumPath, Query, RawQuery, Request},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -12,6 +12,7 @@ use mime_guess;
 use serde_json::{Value, json};
 use std::{
     io::{Cursor, SeekFrom, Write},
+    net::SocketAddr, //new
     path::{Component, Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -28,10 +29,15 @@ use crate::{
 };
 
 pub async fn api_login(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(data): Json<LoginForm>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if data.password == *APP_PASSWORD {
-        println!("Successful API login generated on {}", get_time());
+        println!(
+            "Successful API login generated on {} by user {}",
+            get_time(),
+            addr.ip()
+        );
 
         let expiration = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -56,8 +62,14 @@ pub async fn api_login(
             "token": token
         })))
     } else {
-        println!("Failed API login attempt with password '{}'", data.password);
+        println!(
+            "Failed API login attempt on {} from user {}",
+            get_time(),
+            addr.ip()
+        );
 
+        //brief delay to slow down brute-force guessing
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({"status": "error", "message": "Invalid password"})),

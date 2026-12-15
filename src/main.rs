@@ -110,7 +110,7 @@ static JWT_SECRET: Lazy<String> = Lazy::new(|| {
         .map(char::from)
         .collect();
 
-    println!("🔐 Security: Generated a temporary, in-memory JWT Secret for this session.");
+    println!("🔐 Security: Generated a temporary Secret for this session.");
 
     random_string
 });
@@ -408,7 +408,7 @@ async fn main() {
     // 2. Bind using axum-server with the TLS config
     axum_server::bind_rustls(addr, config)
         .handle(handle)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .unwrap();
 }
